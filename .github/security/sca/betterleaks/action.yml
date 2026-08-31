@@ -26,8 +26,8 @@ inputs:
     default: 'true'
     required: false
   command:
-    description: 'Betterleaks command to run (git or dir)'
-    default: 'dir'
+    description: 'Betterleaks command to run. "git" scans commit history and honors git binary detection (recommended, matches the periodic audit tooling). "dir" scans the working tree byte-by-byte and can flag binary blobs as false positives.'
+    default: 'git'
     required: false
 
 runs:
@@ -44,20 +44,46 @@ runs:
         COMMAND: ${{ inputs.command }}
         SCAN_PATH: ${{ inputs.path }}
       run: |
-        VERSION="v1.1.1" # Only change this to update the version
+        VERSION="v1.8.1" # Only change this to update the version
         OPTS=""
         if [ -n "$CONFIG_PATH" ]; then OPTS="$OPTS --config $CONFIG_PATH"; fi
         if [ -n "$BASELINE_PATH" ]; then OPTS="$OPTS --baseline-path $BASELINE_PATH"; fi
         if [ "$VALIDATION" == "true" ]; then OPTS="$OPTS --validation"; fi
-        
-        echo "Running Betterleaks scan version $VERSION..."
-        
+
+        # In "git" mode Betterleaks scans the repository at SCAN_PATH by walking commit
+        # history (git log -p). This honors git's binary-file detection, so committed
+        # binary blobs (e.g. Firestore emulator dumps) are skipped instead of being
+        # scanned byte-by-byte and producing thousands of false positives.
+        # NOTE: git mode requires full history in the checkout. Callers must use
+        #   actions/checkout with `fetch-depth: 0` (see README), otherwise the shallow
+        #   default (depth 1) leaves almost no history to scan.
+        # In "dir" mode Betterleaks scans the working tree on disk (byte-by-byte).
+        if [ "$COMMAND" == "git" ] && [ ! -d "$WORKSPACE/.git" ]; then
+          echo "::warning::Betterleaks is running in 'git' mode but no .git directory was found in the workspace. Ensure actions/checkout uses 'fetch-depth: 0'. Falling back to 'dir' mode for this run."
+          COMMAND="dir"
+        fi
+
+        echo "Running Betterleaks scan version $VERSION in '$COMMAND' mode..."
+
         # Pull the image
         docker pull ghcr.io/betterleaks/betterleaks:$VERSION > /dev/null
-        
-        # Run betterleaks and capture output for formatting
-        # We use 'dir' scan to scan the current workspace state
+
+        # Run betterleaks and capture output for formatting.
+        # GIT_CONFIG_* env vars mark /workspace as a git "safe.directory". In git mode
+        # Betterleaks shells out to git against the bind-mounted repo, whose files are
+        # owned by the runner user, not the container user. Without this, git aborts with
+        # "detected dubious ownership", Betterleaks scans 0 bytes, writes an empty report,
+        # and the scan silently reports "no leaks" (a false negative). See:
+        # https://git-scm.com/docs/git-config#Documentation/git-config.txt-safedirectory
+        # Capture the exit code without letting `set -e` (the default for GitHub composite
+        # bash steps: `bash -e -o pipefail`) abort the step. Betterleaks exits 1 when it
+        # FINDS leaks, which is a successful scan, not an error — so we must not let that
+        # kill the step here. `|| SCAN_EXIT=$?` records the code; SCAN_EXIT stays 0 on success.
+        SCAN_EXIT=0
         docker run --rm \
+          -e GIT_CONFIG_COUNT=1 \
+          -e GIT_CONFIG_KEY_0=safe.directory \
+          -e GIT_CONFIG_VALUE_0=/workspace \
           -v "$WORKSPACE":/workspace \
           -w /workspace \
           ghcr.io/betterleaks/betterleaks:$VERSION \
@@ -66,39 +92,153 @@ runs:
           --no-color \
           --report-format json \
           --report-path betterleaks-report.json \
-          $OPTS > betterleaks-output.txt 2>&1 || true
+          $OPTS > betterleaks-output.txt 2>&1 || SCAN_EXIT=$?
 
         # Strip ANSI escape codes from the output for cleaner PR comments
         sed -i "s/$(printf '\033')\[[0-9;]*[mK]//g" betterleaks-output.txt
-          
+
+        # Always surface Betterleaks' own output in the job log (previously it was hidden
+        # in a file, which masked scan failures like the dubious-ownership error).
+        echo "----- Betterleaks output -----"
+        cat betterleaks-output.txt
+        echo "------------------------------"
+
+        # Betterleaks exit codes: 0 = no leaks, 1 = leaks found (both are successful scans).
+        # Any other exit code means the scan itself failed (e.g. git error) and must NOT be
+        # reported as "no leaks". Also treat a missing report as a hard failure.
+        if [ "$SCAN_EXIT" != "0" ] && [ "$SCAN_EXIT" != "1" ]; then
+          echo "::error::Betterleaks scan failed (exit code $SCAN_EXIT). See output above. Not reporting results to avoid a false negative."
+          exit 1
+        fi
+        if [ ! -f betterleaks-report.json ]; then
+          echo "::error::Betterleaks did not produce a report. See output above."
+          exit 1
+        fi
+        # Guard against the silent 0-byte-scan case: a real scan reports scanned bytes.
+        if grep -q "scanned ~0 bytes" betterleaks-output.txt; then
+          echo "::error::Betterleaks scanned 0 bytes — the git repository was not scanned (check checkout / git ownership). Not reporting results to avoid a false negative."
+          exit 1
+        fi
+
+    - name: Deduplicate and classify findings
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+      run: |
+        # In git mode the raw report contains one entry per commit a secret appears in,
+        # so a single leaked secret shows up many times. This step replicates the periodic
+        # security-audit tool's post-processing so the PR result matches the security
+        # dashboard's deduplicated count:
+        #   1. Dedup raw findings by (File, Secret, RuleID).
+        #   2. Classify each unique secret as "present" (still in the HEAD of any remote
+        #      branch tip) or "history" (only in old commits) via `git grep`.
+        #   3. Second-stage dedup by (Description, File, StartLine, Link, presence).
+        # Presence -> severity: present = CRITICAL, history = MEDIUM.
+        # This only applies to git mode (dir mode has no commit history to dedup/classify).
+        if [ "$COMMAND" != "git" ]; then
+          echo "Not in git mode; skipping dedup/classification (dir-mode findings are 1:1 with files)."
+          # Normalize: add a neutral presence field so the formatter is mode-agnostic.
+          if [ -s betterleaks-report.json ]; then
+            jq '[ .[] | . + {presence: "present"} ]' betterleaks-report.json > betterleaks-report.dedup.json
+          else
+            echo "[]" > betterleaks-report.dedup.json
+          fi
+          exit 0
+        fi
+
+        if [ ! -s betterleaks-report.json ] || [ "$(jq 'length' betterleaks-report.json)" = "0" ]; then
+          echo "[]" > betterleaks-report.dedup.json
+          exit 0
+        fi
+
+        RAW_COUNT=$(jq 'length' betterleaks-report.json)
+        echo "Raw findings before dedup: $RAW_COUNT"
+
+        # Collect remote branch tips (exclude the bare "origin" HEAD alias and *-> symrefs).
+        BRANCH_TIPS=()
+        while IFS= read -r tip; do
+          [ -n "$tip" ] && BRANCH_TIPS+=("$tip")
+        done < <(git branch -r --format='%(refname:short)' 2>/dev/null | grep -vE '(^origin$|->)' || true)
+        if [ "${#BRANCH_TIPS[@]}" -eq 0 ]; then
+          echo "::warning::No remote branch tips found; presence classification will fall back to HEAD. Ensure actions/checkout uses 'fetch-depth: 0'."
+          BRANCH_TIPS=("HEAD")
+        fi
+        echo "Classifying against ${#BRANCH_TIPS[@]} branch tip(s)."
+
+        # 1. Dedup by (File, Secret, RuleID) (stable: keeps first occurrence).
+        jq -c 'unique_by([.File, .Secret, .RuleID]) | .[]' betterleaks-report.json > bl_unique.jsonl
+
+        # 2. Classify present vs history.
+        : > bl_classified.jsonl
+        while IFS= read -r finding; do
+          file=$(jq -r '.File' <<<"$finding")
+          secret=$(jq -r '.Secret' <<<"$finding")
+          if git grep -q -F -e "$secret" "${BRANCH_TIPS[@]}" -- "$file" 2>/dev/null; then
+            presence="present"
+          else
+            presence="history"
+          fi
+          jq -c --arg p "$presence" '. + {presence: $p}' <<<"$finding" >> bl_classified.jsonl
+        done < bl_unique.jsonl
+
+        # 3. Second-stage dedup, matching the audit tool's filter_gitleaks.
+        jq -s 'unique_by([.Description, .File, .StartLine, .Link, .presence])' bl_classified.jsonl > betterleaks-report.dedup.json
+
+        FINAL_COUNT=$(jq 'length' betterleaks-report.dedup.json)
+        PRESENT_COUNT=$(jq '[.[] | select(.presence == "present")] | length' betterleaks-report.dedup.json)
+        HISTORY_COUNT=$(jq '[.[] | select(.presence == "history")] | length' betterleaks-report.dedup.json)
+        echo "Deduplicated findings: $FINAL_COUNT (present: $PRESENT_COUNT, history: $HISTORY_COUNT)"
+
+        rm -f bl_unique.jsonl bl_classified.jsonl
+
     - name: Format Betterleaks Scan Result
       shell: bash
       id: format
       run: |
-        if [ ! -f betterleaks-report.json ] || [ ! -s betterleaks-report.json ]; then
+        REPORT=betterleaks-report.dedup.json
+        if [ ! -f "$REPORT" ]; then
           echo "### ⚠️ Betterleaks scan failed to produce a report, please contact the DevOps team to resolve this issue" > formatted-results.md
           echo "has_leaks=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        # Check for leaks in JSON report
-        LEAKS_COUNT=$(jq '. | length' betterleaks-report.json 2>/dev/null || echo 0)
-        
-        if [ "$LEAKS_COUNT" -gt 0 ]; then
+        # Counts from the deduplicated + classified report (matches the security dashboard).
+        TOTAL_COUNT=$(jq 'length' "$REPORT" 2>/dev/null || echo 0)
+        PRESENT_COUNT=$(jq '[.[] | select(.presence == "present")] | length' "$REPORT" 2>/dev/null || echo 0)
+        HISTORY_COUNT=$(jq '[.[] | select(.presence == "history")] | length' "$REPORT" 2>/dev/null || echo 0)
+
+        # The action fails only on secrets that are still PRESENT in current code, mirroring
+        # the audit tool's behavior (historical secrets are informational warnings).
+        if [ "$PRESENT_COUNT" -gt 0 ]; then
           echo "has_leaks=true" >> "$GITHUB_OUTPUT"
-          echo -e "### ❌ Betterleaks detected $LEAKS_COUNT potential secrets\n" > formatted-results.md
-          
-          echo "#### 🔍 Findings" >> formatted-results.md
-          echo "| File | Line | Description |" >> formatted-results.md
-          echo "| ---- | ---- | ----------- |" >> formatted-results.md
-          # Parse JSON and format as markdown table rows
-          jq -r '.[] | "| \(.File) | \(.StartLine) | \(.Description) |"' betterleaks-report.json >> formatted-results.md
-          
-          echo -e "\n<details><summary>Scan Details</summary>\n\n\`\`\`\n$(cat betterleaks-output.txt)\n\`\`\`\n</details>" >> formatted-results.md
         else
           echo "has_leaks=false" >> "$GITHUB_OUTPUT"
-          echo -e "### ✅ No potential secrets detected by Betterleaks" > formatted-results.md
         fi
+
+        if [ "$TOTAL_COUNT" -eq 0 ]; then
+          echo "### ✅ No potential secrets detected by Betterleaks" > formatted-results.md
+          exit 0
+        fi
+
+        if [ "$PRESENT_COUNT" -gt 0 ]; then
+          echo -e "### ❌ Betterleaks detected $PRESENT_COUNT secret(s) present in the code ($HISTORY_COUNT additional in history)\n" > formatted-results.md
+        else
+          echo -e "### ⚠️ Betterleaks detected $HISTORY_COUNT secret(s) in git history only (none present in current code)\n" > formatted-results.md
+        fi
+
+        echo "#### 🔍 Findings" >> formatted-results.md
+        echo "| Status | Severity | File | Line | Description |" >> formatted-results.md
+        echo "| ------ | -------- | ---- | ---- | ----------- |" >> formatted-results.md
+        # Present first (critical), then history (medium). Secret value is never printed.
+        jq -r '
+          sort_by(if .presence == "present" then 0 else 1 end)[] |
+          if .presence == "present"
+          then "| PRESENT | critical | \(.File) | \(.StartLine) | \(.Description) |"
+          else "| HISTORY | medium | \(.File) | \(.StartLine) | \(.Description) |"
+          end
+        ' "$REPORT" >> formatted-results.md
+
+        echo -e "\n<details><summary>Scan Details</summary>\n\n\`\`\`\n$(cat betterleaks-output.txt)\n\`\`\`\n</details>" >> formatted-results.md
 
     - name: Betterleaks comment
       if: ${{ inputs.pr_id && inputs.github_token }}
@@ -117,4 +257,4 @@ runs:
 
     - name: Clean up temporary files
       shell: bash
-      run: rm -f betterleaks-report.json betterleaks-output.txt formatted-results.md
+      run: rm -f betterleaks-report.json betterleaks-report.dedup.json betterleaks-output.txt formatted-results.md bl_unique.jsonl bl_classified.jsonl
