@@ -95,8 +95,14 @@ runs:
           echo -e "### ✅ No potential issues detected by Semgrep" > formatted-results.md
         fi
 
+    # Fork pull_request runs receive a read-only GITHUB_TOKEN.
+    - name: Write Semgrep results to the job summary
+      if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+      shell: bash
+      run: cat formatted-results.md >> "$GITHUB_STEP_SUMMARY"
+
     - name: Semgrep comment
-      if: ${{ inputs.pr_id && inputs.github_token }}
+      if: ${{ inputs.pr_id && inputs.github_token && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
       uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       with:
         token: ${{ inputs.github_token }}
