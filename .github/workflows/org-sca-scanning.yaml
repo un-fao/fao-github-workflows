@@ -15,9 +15,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Select Betterleaks configuration from the PR base
+        if: ${{ github.event.pull_request.base.sha != '' }}
+        id: betterleaks-config
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Read the rules from the PR base so changes in this PR only take effect after merge.
+          # Fail if the base commit is unavailable rather than falling back to built-in rules.
+          git cat-file -e "$BASE_SHA^{commit}"
+          # Prefer the Betterleaks filename and fall back to the legacy Gitleaks filename.
+          # If neither file is found, leave the output unset so the scanner uses built-in rules.
+          for config in .betterleaks.toml .gitleaks.toml; do
+            entry=$(git ls-tree "$BASE_SHA" -- "$config")
+            # Git modes 100644 and 100755 are regular files. Skip missing entries and symlinks.
+            case "$entry" in
+              "100644 blob "*|"100755 blob "*) ;;
+              *) continue ;;
+            esac
+            # Copy the base version into the workspace so the scanner container can read it.
+            config_dir=$(mktemp -d .betterleaks-ci.XXXXXXXX)
+            git show "$BASE_SHA:$config" > "$config_dir/$config"
+            echo "path=$config_dir/$config" >> "$GITHUB_OUTPUT"
+            break
+          done
+
       - name: Run Betterleaks
         uses: un-fao/fao-github-workflows/.github/security/sca/betterleaks@main
         with:
+          config_path: ${{ steps.betterleaks-config.outputs.path }}
           pr_id: ${{ github.event.pull_request.number }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 

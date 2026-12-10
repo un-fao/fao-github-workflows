@@ -44,11 +44,11 @@ runs:
         COMMAND: ${{ inputs.command }}
         SCAN_PATH: ${{ inputs.path }}
       run: |
-        VERSION="v1.8.1" # Only change this to update the version
-        OPTS=""
-        if [ -n "$CONFIG_PATH" ]; then OPTS="$OPTS --config $CONFIG_PATH"; fi
-        if [ -n "$BASELINE_PATH" ]; then OPTS="$OPTS --baseline-path $BASELINE_PATH"; fi
-        if [ "$VALIDATION" == "true" ]; then OPTS="$OPTS --validation"; fi
+        VERSION="v1.10.1" # Only change this to update the version
+        OPTS=()
+        if [ -n "$CONFIG_PATH" ]; then OPTS+=(--config "$CONFIG_PATH"); fi
+        if [ -n "$BASELINE_PATH" ]; then OPTS+=(--baseline-path "$BASELINE_PATH"); fi
+        if [ "$VALIDATION" == "true" ]; then OPTS+=(--validation); fi
 
         # In "git" mode Betterleaks scans the repository at SCAN_PATH by walking commit
         # history (git log -p). This honors git's binary-file detection, so committed
@@ -92,7 +92,7 @@ runs:
           --no-color \
           --report-format json \
           --report-path betterleaks-report.json \
-          $OPTS > betterleaks-output.txt 2>&1 || SCAN_EXIT=$?
+          "${OPTS[@]}" > betterleaks-output.txt 2>&1 || SCAN_EXIT=$?
 
         # Strip ANSI escape codes from the output for cleaner PR comments
         sed -i "s/$(printf '\033')\[[0-9;]*[mK]//g" betterleaks-output.txt
