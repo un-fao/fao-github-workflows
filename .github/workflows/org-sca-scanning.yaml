@@ -13,6 +13,8 @@ jobs:
   secret-scanning:
     name: Secret Scanning - Betterleaks
     runs-on: ubuntu-latest
+    outputs:
+      report_artifact_id: ${{ steps.scan.outputs.report_artifact_id }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -45,20 +47,35 @@ jobs:
           done
 
       - name: Run Betterleaks
+        id: scan
         uses: un-fao/fao-github-workflows/.github/security/sca/betterleaks@main
         with:
           config_path: ${{ steps.betterleaks-config.outputs.path }}
-          pr_id: ${{ github.event.pull_request.number }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          upload_report: ${{ github.event.pull_request.number != null }}
 
   sast-scanning:
     name: SAST Scanning - Semgrep
     runs-on: ubuntu-latest
+    outputs:
+      report_artifact_id: ${{ steps.scan.outputs.report_artifact_id }}
     steps:
       - uses: actions/checkout@v6
       - name: Run Semgrep
+        id: scan
         uses: un-fao/fao-github-workflows/.github/security/sca/semgrep@main
         with:
-          pr_id: ${{ github.event.pull_request.number }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
           fail_threshold: ERROR
+          upload_report: ${{ github.event.pull_request.number != null }}
+
+  security-report:
+    name: Publish security scan report
+    needs: [secret-scanning, sast-scanning]
+    if: ${{ !cancelled() && github.event.pull_request.number != null }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: org-sca-report-${{ github.event.pull_request.number }}
+    steps:
+      - uses: un-fao/fao-github-workflows/.github/security/sca/pr-report@main
+        with:
+          betterleaks_artifact_id: ${{ needs.secret-scanning.outputs.report_artifact_id }}
+          semgrep_artifact_id: ${{ needs.sast-scanning.outputs.report_artifact_id }}

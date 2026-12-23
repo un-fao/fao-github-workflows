@@ -23,6 +23,15 @@ inputs:
     description: 'Minimum severity level to fail the action (ERROR, WARNING, INFO)'
     default: 'ERROR'
     required: false
+  upload_report:
+    description: 'Upload a findings-only report for the combined PR comment'
+    default: 'false'
+    required: false
+
+outputs:
+  report_artifact_id:
+    description: 'Artifact ID of the combined report, if uploaded'
+    value: ${{ steps.upload-report.outputs.artifact-id }}
 
 runs:
   using: 'composite'
@@ -53,6 +62,8 @@ runs:
       id: format
       env:
         FAIL_THRESHOLD: ${{ inputs.fail_threshold }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
+        UPLOAD_REPORT: ${{ inputs.upload_report }}
       run: |
         if [ ! -f semgrep-report.json ] || [ ! -s semgrep-report.json ]; then
           echo "### ⚠️ Semgrep scan failed to produce a report, please contact the DevOps team to resolve this issue" > formatted-results.md
@@ -66,17 +77,31 @@ runs:
         # Determine if we should fail based on threshold
         # FAIL_THRESHOLD is provided via env
         if [ "$FAIL_THRESHOLD" == "ERROR" ]; then
-          FAIL_COUNT=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' semgrep-report.json 2>/dev/null || echo 0)
+          FILTER='.extra.severity == "ERROR"'
         elif [ "$FAIL_THRESHOLD" == "WARNING" ]; then
-          FAIL_COUNT=$(jq '[.results[] | select(.extra.severity == "ERROR" or .extra.severity == "WARNING")] | length' semgrep-report.json 2>/dev/null || echo 0)
+          FILTER='.extra.severity == "ERROR" or .extra.severity == "WARNING"'
         else
-          FAIL_COUNT=$FINDINGS_COUNT
+          FILTER='true'
         fi
+        FAIL_COUNT=$(jq "[.results[] | select($FILTER)] | length" semgrep-report.json 2>/dev/null || echo 0)
 
         if [ "$FAIL_COUNT" -gt 0 ]; then
           echo "should_fail=true" >> "$GITHUB_OUTPUT"
         else
           echo "should_fail=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$UPLOAD_REPORT" == "true" ] && jq -e '(.results | type) == "array"' semgrep-report.json > /dev/null; then
+          report_dir=$(mktemp -d "$RUNNER_TEMP/sca-semgrep.XXXXXXXX")
+          jq --arg enforce "$FAIL_ON_FINDINGS" "
+            [.results[] | {
+              blocking: (\$enforce == \"true\" and ($FILTER)),
+              file: .path, line: .start.line, severity: .extra.severity, message: .extra.message
+            }]
+          " semgrep-report.json > "$report_dir/sca-semgrep.json"
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+          echo "report_name=${report_dir##*/}" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
 
         if [ "$FINDINGS_COUNT" -gt 0 ]; then
@@ -97,17 +122,27 @@ runs:
 
     # Fork pull_request runs receive a read-only GITHUB_TOKEN.
     - name: Write Semgrep results to the job summary
-      if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+      if: ${{ inputs.upload_report != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
       shell: bash
       run: cat formatted-results.md >> "$GITHUB_STEP_SUMMARY"
 
     - name: Semgrep comment
-      if: ${{ inputs.pr_id && inputs.github_token && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
+      if: ${{ inputs.upload_report != 'true' && inputs.pr_id && inputs.github_token && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
       uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       with:
         token: ${{ inputs.github_token }}
         issue-number: ${{ inputs.pr_id }}
         body-file: formatted-results.md
+
+    - name: Upload Semgrep report
+      id: upload-report
+      if: ${{ steps.format.outputs.report_dir != '' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        path: ${{ steps.format.outputs.report_dir }}/sca-semgrep.json
+        name: ${{ steps.format.outputs.report_name }}
+        if-no-files-found: error
 
     - name: Fail if findings found
       if: ${{ inputs.fail_on_findings == 'true' && steps.format.outputs.should_fail == 'true' }}
