@@ -1,0 +1,41 @@
+name: 'Security Scan PR Report'
+description: 'Publish or update a combined report for Betterleaks and Semgrep'
+inputs:
+  betterleaks_artifact_id:
+    description: 'Artifact ID of the Betterleaks report'
+    required: false
+  semgrep_artifact_id:
+    description: 'Artifact ID of the Semgrep report'
+    required: false
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download Betterleaks report
+      id: betterleaks
+      if: ${{ inputs.betterleaks_artifact_id != '' }}
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        artifact-ids: ${{ inputs.betterleaks_artifact_id }}
+        path: ${{ runner.temp }}/sca-pr-reports/betterleaks
+
+    - name: Download Semgrep report
+      id: semgrep
+      if: ${{ inputs.semgrep_artifact_id != '' }}
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        artifact-ids: ${{ inputs.semgrep_artifact_id }}
+        path: ${{ runner.temp }}/sca-pr-reports/semgrep
+
+    - name: Publish combined report
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BETTERLEAKS_ID: ${{ inputs.betterleaks_artifact_id }}
+        SEMGREP_ID: ${{ inputs.semgrep_artifact_id }}
+        BETTERLEAKS_DOWNLOADED: ${{ steps.betterleaks.outcome == 'success' }}
+        SEMGREP_DOWNLOADED: ${{ steps.semgrep.outcome == 'success' }}
+        SUMMARY_ONLY: ${{ github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' }}
+      run: python3 "$GITHUB_ACTION_PATH/publish.py"

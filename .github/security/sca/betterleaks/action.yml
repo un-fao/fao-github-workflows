@@ -29,6 +29,15 @@ inputs:
     description: 'Betterleaks command to run. "git" scans commit history and honors git binary detection (recommended, matches the periodic audit tooling). "dir" scans the working tree byte-by-byte and can flag binary blobs as false positives.'
     default: 'git'
     required: false
+  upload_report:
+    description: 'Upload a findings-only report for the combined PR comment'
+    default: 'false'
+    required: false
+
+outputs:
+  report_artifact_id:
+    description: 'Artifact ID of the combined report, if uploaded'
+    value: ${{ steps.upload-report.outputs.artifact-id }}
 
 runs:
   using: 'composite'
@@ -64,6 +73,7 @@ runs:
         fi
 
         echo "Running Betterleaks scan version $VERSION in '$COMMAND' mode..."
+        echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
 
         # Pull the image
         docker pull ghcr.io/betterleaks/betterleaks:$VERSION > /dev/null
@@ -194,6 +204,10 @@ runs:
     - name: Format Betterleaks Scan Result
       shell: bash
       id: format
+      env:
+        UPLOAD_REPORT: ${{ inputs.upload_report }}
+        FAIL_ON_LEAKS: ${{ inputs.fail_on_leaks }}
+        COMMAND: ${{ steps.scan.outputs.command }}
       run: |
         REPORT=betterleaks-report.dedup.json
         if [ ! -f "$REPORT" ]; then
@@ -213,6 +227,23 @@ runs:
           echo "has_leaks=true" >> "$GITHUB_OUTPUT"
         else
           echo "has_leaks=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$UPLOAD_REPORT" == "true" ]; then
+          report_dir=$(mktemp -d "$RUNNER_TEMP/sca-betterleaks.XXXXXXXX")
+          # Export display fields only, never raw matches, secret values or scan logs.
+          jq --arg enforce "$FAIL_ON_LEAKS" --arg command "$COMMAND" --arg revision "$GITHUB_SHA" '
+            [.[] | {
+              blocking: ($enforce == "true" and .presence == "present"),
+              status: .presence,
+              severity: (if .presence == "present" then "critical" else "medium" end),
+              commit: (if $command == "dir" then $revision else .Commit end),
+              file: .File, line: .StartLine, message: .Description
+            }]
+          ' "$REPORT" > "$report_dir/sca-betterleaks.json"
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+          echo "report_name=${report_dir##*/}" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
 
         if [ "$TOTAL_COUNT" -eq 0 ]; then
@@ -242,17 +273,27 @@ runs:
 
     # Fork pull_request runs receive a read-only GITHUB_TOKEN.
     - name: Write Betterleaks results to the job summary
-      if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+      if: ${{ inputs.upload_report != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
       shell: bash
       run: cat formatted-results.md >> "$GITHUB_STEP_SUMMARY"
 
     - name: Betterleaks comment
-      if: ${{ inputs.pr_id && inputs.github_token && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
+      if: ${{ inputs.upload_report != 'true' && inputs.pr_id && inputs.github_token && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
       uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       with:
         token: ${{ inputs.github_token }}
         issue-number: ${{ inputs.pr_id }}
         body-file: formatted-results.md
+
+    - name: Upload Betterleaks report
+      id: upload-report
+      if: ${{ steps.format.outputs.report_dir != '' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        path: ${{ steps.format.outputs.report_dir }}/sca-betterleaks.json
+        name: ${{ steps.format.outputs.report_name }}
+        if-no-files-found: error
 
     - name: Fail if leaks found
       if: ${{ inputs.fail_on_leaks == 'true' && steps.format.outputs.has_leaks == 'true' }}
